@@ -134,6 +134,12 @@ min-coverage = 100.0
 include = ["src", "tests"]
 exclude = ["experiments"]
 
+# Triton 3.8 models JIT and constexpr decorators as invariant callables.
+# ty reports identical expected and actual signatures for their DSL calls.
+[[tool.ty.overrides]]
+include = ["**/triton/language/standard.py"]
+analysis.replace-imports-with-any = ["triton.runtime.jit"]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]

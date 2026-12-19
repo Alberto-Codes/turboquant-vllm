@@ -397,7 +397,7 @@ class TestCompressedDynamicCache:
         cache.update(
             torch.randn(1, 4, 10, DIM), torch.randn(1, 4, 10, DIM), layer_idx=0
         )
-        l0_keys = cache.layers[0].keys
+        l0_keys = getattr(cache.layers[0], "keys", None)
         assert l0_keys is not None
         assert l0_keys.numel() > 0
 
@@ -405,8 +405,8 @@ class TestCompressedDynamicCache:
         cache.update(
             torch.randn(1, 4, 10, DIM), torch.randn(1, 4, 10, DIM), layer_idx=1
         )
-        l0_after = cache.layers[0].keys
-        l1_keys = cache.layers[1].keys
+        l0_after = getattr(cache.layers[0], "keys", None)
+        l1_keys = getattr(cache.layers[1], "keys", None)
         assert l0_after is not None
         assert l0_after.numel() > 0  # Not freed
         assert l1_keys is not None
@@ -545,7 +545,7 @@ class TestLazyInitCompat:
 
 @pytest.mark.parametrize("wrapper", [CompressedDynamicCache, TurboQuantKVCache])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_update_preserves_metadata(wrapper, enabled):
+def test_update_preserves_metadata(wrapper, enabled, monkeypatch):
     from transformers import DynamicCache
 
     cache = DynamicCache()
@@ -556,7 +556,7 @@ def test_update_preserves_metadata(wrapper, enabled):
         received.append((args, kwargs))
         return original(key, value, layer_idx)
 
-    cache.update = record
+    monkeypatch.setattr(cache, "update", record)
     positions = torch.arange(2)
     metadata = {"cache_position": positions}
     states = torch.randn(1, 1, 2, DIM)
@@ -572,7 +572,7 @@ def test_update_preserves_metadata(wrapper, enabled):
     ]
 
 
-def test_failed_update_does_not_append_packed_tokens():
+def test_failed_update_does_not_append_packed_tokens(monkeypatch):
     from transformers import DynamicCache
 
     cache = DynamicCache()
@@ -580,7 +580,7 @@ def test_failed_update_does_not_append_packed_tokens():
     def reject(key, value, layer_idx):
         raise AssertionError("unexpected call")
 
-    cache.update = reject
+    monkeypatch.setattr(cache, "update", reject)
     states = torch.randn(1, 1, 2, DIM)
     with CompressedDynamicCache(cache, head_dim=DIM) as wrapped:
         for fused in (False, True):

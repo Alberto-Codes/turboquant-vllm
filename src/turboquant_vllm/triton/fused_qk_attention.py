@@ -234,7 +234,7 @@ def fused_qk_scores(
             dtype=torch.float32,
         )
 
-        grid = (batch * n_q_heads, triton.cdiv(kv_len, 64))
+        grid = (batch * n_q_heads, triton.cdiv(kv_len, 64))  # ty: ignore[invalid-argument-type]
 
         _fused_qk_nibble_kernel[grid](
             q_slice,

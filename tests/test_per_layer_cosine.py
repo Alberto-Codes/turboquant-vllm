@@ -57,7 +57,7 @@ def _per_layer_cosine(
 
     cosines = []
     for layer_idx in range(num_layers):
-        decompressed = cache.layers[layer_idx].keys
+        decompressed = getattr(cache.layers[layer_idx], "keys", None)
         assert decompressed is not None  # populated by cache.update above
         original = originals[layer_idx]
         cos = F.cosine_similarity(original.flatten(), decompressed.flatten(), dim=0)
@@ -150,7 +150,7 @@ def _cached_autoregressive_decode(
 
     prefill_cosines = []
     for layer_idx in range(num_layers):
-        layer_keys = cache.layers[layer_idx].keys
+        layer_keys = getattr(cache.layers[layer_idx], "keys", None)
         assert layer_keys is not None  # populated by cache.update above
         decompressed = layer_keys[:, :, :prefill_len, :]
         cos = F.cosine_similarity(
@@ -172,7 +172,7 @@ def _cached_autoregressive_decode(
     decode_cosines = []
     for layer_idx in range(num_layers):
         all_orig = torch.cat(decode_originals[layer_idx], dim=2)
-        layer_keys = cache.layers[layer_idx].keys
+        layer_keys = getattr(cache.layers[layer_idx], "keys", None)
         assert layer_keys is not None  # populated by decode loop above
         decompressed = layer_keys[:, :, prefill_len:, :]
         cos = F.cosine_similarity(all_orig.flatten(), decompressed.flatten(), dim=0)

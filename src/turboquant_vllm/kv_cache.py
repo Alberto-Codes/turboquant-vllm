@@ -178,8 +178,10 @@ class TurboQuantKVCache:
             key_states: Key tensor, shape (batch, heads, seq_len, head_dim).
             value_states: Value tensor, same shape as key_states.
             layer_idx: Transformer layer index.
-            *args: Positional update metadata passed to the underlying cache.
-            **kwargs: Keyword update metadata passed to the underlying cache.
+
+        Other Parameters:
+            *args: Positional metadata for the underlying cache.
+            **kwargs: Keyword metadata for the underlying cache.
 
         Returns:
             Tuple of (keys, values) decompressed for immediate attention use.
@@ -709,8 +711,10 @@ class CompressedDynamicCache:
             key_states: Key tensor, shape ``(batch, heads, seq_len, head_dim)``.
             value_states: Value tensor, same shape as key_states.
             layer_idx: Transformer layer index.
-            *args: Positional update metadata passed to the underlying cache.
-            **kwargs: Keyword update metadata passed to the underlying cache.
+
+        Other Parameters:
+            *args: Positional metadata for the underlying cache.
+            **kwargs: Keyword metadata for the underlying cache.
 
         Returns:
             Tuple of ``(keys, values)`` decompressed for attention use.
