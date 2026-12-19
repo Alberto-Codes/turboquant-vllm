@@ -29,7 +29,6 @@ Examples:
 
 See Also:
     :mod:`turboquant_vllm.triton.tq4_decompress`: Phase 3c.8 fused decompress.
-    :mod:`turboquant_vllm.vllm.tq4_backend`: vLLM backend that calls this kernel.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 [project]
 name = "turboquant-vllm"
 version = "1.5.0"
-description = "TurboQuant KV cache compression for vLLM — fused Triton kernels, 3.76x compression, 3.7x faster decode on RTX 4090"
+description = "TurboQuant KV cache compression reference for Hugging Face Transformers"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [
@@ -11,12 +11,11 @@ requires-python = ">=3.12"
 dependencies = [
     "torch>=2.6",
     "torchvision>=0.21",
-    "transformers>=4.57",
+    "transformers>=4.57.6,<5.28",
     "molmo-utils>=0.0.1",
     "scipy>=1.10",
     "accelerate>=0.25",
     "einops>=0.8",
-    "vllm>=0.19",
 ]
 keywords = [
     "ai",
@@ -24,7 +23,6 @@ keywords = [
     "turboquant",
     "kv-cache",
     "inference-optimization",
-    "vllm",
     "triton",
     "vision-language-model",
     "molmo",
@@ -51,9 +49,6 @@ Issues = "https://github.com/Alberto-Codes/turboquant-vllm/issues"
 bnb = [
     "bitsandbytes>=0.49.2",
 ]
-vllm = [
-    "vllm>=0.18",
-]
 docs = [
     "mkdocs>=1.6,<2",
     "mkdocs-material>=9.6",
@@ -62,9 +57,6 @@ docs = [
     "mkdocs-section-index>=0.3",
     "mkdocstrings[python]>=1.0",
 ]
-
-[project.entry-points."vllm.general_plugins"]
-tq4_backend = "turboquant_vllm.vllm:register_tq4_backend"
 
 [build-system]
 requires = ["uv_build>=0.11.1,<0.12.0"]
@@ -97,18 +89,6 @@ ignore_imports = [
     "turboquant_vllm.triton.attention_interface -> turboquant_vllm.kv_cache",
 ]
 
-[[tool.importlinter.contracts]]
-name = "vLLM must not leak into core or triton"
-type = "forbidden"
-source_modules = [
-    "turboquant_vllm.lloyd_max",
-    "turboquant_vllm.quantizer",
-    "turboquant_vllm.compressors",
-    "turboquant_vllm.kv_cache",
-    "turboquant_vllm.triton",
-]
-forbidden_modules = ["turboquant_vllm.vllm"]
-
 # --------------------------------------------------------------------------- #
 # ruff
 # --------------------------------------------------------------------------- #
@@ -140,7 +120,7 @@ docstring-code-line-length = "dynamic"
 
 [tool.docvet]
 fail-on = ["enrichment", "freshness", "coverage", "griffe", "presence"]
-extend-exclude = ["scripts/", "src/turboquant_vllm/vllm/", "experiments/"]
+extend-exclude = ["scripts/", "experiments/"]
 
 [tool.docvet.enrichment]
 require-init-params = true
@@ -153,11 +133,6 @@ min-coverage = 100.0
 [tool.ty.src]
 include = ["src", "tests"]
 exclude = ["experiments"]
-
-[[tool.ty.overrides]]
-include = ["src/turboquant_vllm/vllm/**", "tests/test_vllm_*.py"]
-rules.unknown-argument = "ignore"
-analysis.replace-imports-with-any = ["vllm.**"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
@@ -176,7 +151,6 @@ omit = [
     "src/turboquant_vllm/benchmark.py",
     "src/turboquant_vllm/verify.py",
     "src/turboquant_vllm/triton/*",
-    "src/turboquant_vllm/vllm/*",
 ]
 
 [tool.coverage.report]
@@ -186,8 +160,6 @@ show_missing = true
 [tool.uv-secure.vulnerability_criteria]
 ignore_vulnerabilities = [
     "GHSA-5239-wwwm-4pmq",  # Pygments 2.19.1 — ReDoS in AdlLexer. No fix available.
-    "GHSA-w8v5-vhqr-4h9v",  # diskcache 5.6.3 — transitive via vllm. No fix available.
-    "GHSA-69w3-r845-3855",  # transformers 4.57.6 — pinned by vllm<5. Fix is 5.0.0rc3.
 ]
 allow_unused_ignores = false
 

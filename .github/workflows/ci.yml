@@ -102,3 +102,19 @@ jobs:
         with:
           fetch-depth: 0
       - uses: Alberto-Codes/docvet@v1
+
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uv build
+      - name: Check a resolved installation outside the checkout
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/hf"
+          python="$RUNNER_TEMP/hf/bin/python"
+          uv pip install --python "$python" dist/*.whl
+          cd "$RUNNER_TEMP"
+          uv pip check --python "$python"
+          "$python" -I "$GITHUB_WORKSPACE/scripts/check_install.py"
