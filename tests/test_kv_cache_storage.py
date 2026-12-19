@@ -95,3 +95,30 @@ def test_payload_projection_uses_each_layers_shape() -> None:
             cache.update(key, value, i)
         stats = wrapper.compression_stats()
         assert stats["vram_estimate"][4096] == round((136 + 2 * 264) * 4096 / 2**20, 2)
+
+
+def test_sliding_window_drops_evicted_packed_storage() -> None:
+    from transformers.cache_utils import DynamicSlidingWindowLayer
+
+    cache = DynamicCache()
+    layer = DynamicSlidingWindowLayer(sliding_window=4)
+    cache.layers.append(layer)
+    with CompressedDynamicCache(cache, head_dim=128, bits=4) as wrapper:
+        for tokens, total in [(7, 7), (1, 8), (2, 10)]:
+            key, value = torch.randn(2, 1, 1, tokens, 128, dtype=torch.bfloat16)
+            cache.update(key, value, 0)
+            assert cache.get_seq_length() == total
+            assert layer.keys is not None and layer.values is not None
+            assert layer.keys.shape[-2] == layer.values.shape[-2] == 3
+            indices, norms, values, value_norms = wrapper.get_compressed(0)
+            assert indices.shape[-2] == values.shape[-2] == 3
+            assert norms.shape[-2] == value_norms.shape[-2] == 3
+            torch.testing.assert_close(
+                norms[..., -1, :], key[..., -1, :].float().norm(dim=-1, keepdim=True)
+            )
+            assert wrapper.vram_bytes() == 3 * 136
+            decoded = sum(
+                tensor.untyped_storage().nbytes()
+                for tensor in (layer.keys, layer.values)
+            )
+            assert wrapper.retained_bytes() == decoded + 3 * 136

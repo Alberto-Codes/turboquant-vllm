@@ -690,7 +690,7 @@ class CompressedDynamicCache:
 
         Selects per-head_dim compressors based on the actual dimension
         of the incoming tensors (supports heterogeneous architectures).
-        Stores compressed representations permanently using per-component
+        Stores compressed representations using per-component
         nibble-pack flags (K and V may use different bit-widths). In normal
         mode, uses incremental dequantization (only NEW tokens decompressed).
         In ``fused_mode``, skips decompression entirely — the fused TQ4
@@ -699,9 +699,8 @@ class CompressedDynamicCache:
         Full attention layers in mixed sliding/full models bypass
         compression via ``_full_attn_bypass`` (detected from config),
         with compressed list padding so ``get_seq_length`` delegates
-        correctly. SWA layers compress normally — large models tolerate
-        TQ on local-context layers. Small models (<26B) may degrade
-        NIAH at 2K+ context.
+        correctly. After a normal sliding-window update, packed tensors retain
+        the same suffix as the HF layer.
 
         Works with the ``DynamicCache.layers`` API (transformers >=4.57)
         where each layer is a ``DynamicLayer`` holding ``.keys`` and
@@ -807,18 +806,25 @@ class CompressedDynamicCache:
             self._compressed_keys.append(None)
             self._compressed_values.append(None)
 
-        # Append to compressed storage
-        if self._compressed_keys[layer_idx] is None:
-            self._compressed_keys[layer_idx] = new_ck
-            self._compressed_values[layer_idx] = new_cv
-        else:
-            existing_k = self._compressed_keys[layer_idx]
-            existing_v = self._compressed_values[layer_idx]
-            assert existing_k is not None  # guaranteed by the if-branch above
+        existing_k = self._compressed_keys[layer_idx]
+        existing_v = self._compressed_values[layer_idx]
+        if existing_k is not None:
             assert existing_v is not None
-            self._compressed_keys[layer_idx] = self._cat_layers(existing_k, new_ck)
-            self._compressed_values[layer_idx] = self._cat_layers(existing_v, new_cv)
+            new_ck = self._cat_layers(existing_k, new_ck)
+            new_cv = self._cat_layers(existing_v, new_cv)
 
+        if not self.fused_mode and getattr(layer, "is_sliding", False):
+            # HF returns the full attention input but retains only a suffix.
+            # Clone the suffix so views do not pin evicted packed storage.
+            retained = layer.keys.shape[-2]
+            start = new_ck.indices.shape[-2] - retained
+            if start > 0:
+                for entry in (new_ck, new_cv):
+                    entry.indices = entry.indices[..., start:, :].clone()
+                    entry.norms = entry.norms[..., start:, :].clone()
+
+        self._compressed_keys[layer_idx] = new_ck
+        self._compressed_values[layer_idx] = new_cv
         return result
 
     def _compressed_get_seq_length(self, layer_idx: int = 0) -> int:
