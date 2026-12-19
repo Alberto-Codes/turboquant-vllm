@@ -21,9 +21,6 @@ cd turboquant-vllm
 # Install all dependencies (including dev group)
 uv sync
 
-# Install with vLLM support
-uv sync --extra vllm
-
 # Install with bitsandbytes support
 uv sync --extra bnb
 ```
@@ -37,17 +34,19 @@ uv sync --extra bnb
 uv build
 
 # Outputs in dist/
-#   turboquant_vllm-0.1.0-py3-none-any.whl
-#   turboquant_vllm-0.1.0.tar.gz
+#   turboquant_vllm-*-py3-none-any.whl
+#   turboquant_vllm-*.tar.gz
 ```
 
 ---
+
+See the [clean-wheel example](site/usage/huggingface.md) for CPU validation and the [migration guide](site/usage/vllm.md) for isolated native discovery.
 
 ## Testing
 
 ```bash
 # Run all unit tests (CPU, no GPU required)
-uv run pytest tests/ -v
+uv run pytest tests/ -v -m "not gpu and not benchmark"
 
 # Run only unit tests
 uv run pytest tests/ -v -m unit
@@ -56,10 +55,10 @@ uv run pytest tests/ -v -m unit
 uv run pytest tests/ -v -m gpu
 
 # Run with coverage
-uv run pytest tests/ --cov --cov-report=term-missing
+uv run pytest tests/ -m "not gpu and not benchmark" --cov --cov-report=term-missing
 
 # Run specific test file
-uv run pytest tests/test_kv_cache.py -v
+uv run pytest tests/test_kv_cache_core.py -v
 ```
 
 ### Test Markers
@@ -74,7 +73,7 @@ uv run pytest tests/test_kv_cache.py -v
 ### Test Configuration
 
 - **Coverage threshold**: 95% (`fail_under = 95`)
-- **Coverage source**: `turboquant_vllm` (excludes benchmark, triton, vllm modules)
+- **Coverage source**: `turboquant_vllm` (excludes benchmark, verify and Triton modules)
 - **Strict markers**: All markers must be declared
 - **Random ordering**: `pytest-randomly` shuffles test order
 
@@ -108,19 +107,15 @@ uv run docvet check
 
 - **Fail on**: enrichment, freshness, coverage, griffe, presence
 - **Min coverage**: 100% (all public APIs must be documented)
-- **Excludes**: `scripts/`, `src/turboquant_vllm/vllm/`, `experiments/`
+- **Excludes**: `scripts/`, `experiments/`
 
 ---
 
 ## Security
 
 ```bash
-# Check for dependency vulnerabilities
-uv run uv-secure
-
-# Vulnerability suppressions are in pyproject.toml:
-# [tool.uv-secure.vulnerability_criteria]
-# allow_unused_ignores = false  (enforces cleanup of stale entries)
+# Check locked runtime, optional and development dependencies with uv 0.13.6
+uv audit --locked
 ```
 
 ---
@@ -132,7 +127,7 @@ uv run uv-secure
 uv run python -m turboquant_vllm.benchmark \
     --model allenai/Molmo2-4B --bits 3
 
-# Compressed mode (real VRAM savings, TQ4)
+# Compressed mode (measure peak separately from payload size)
 uv run python -m turboquant_vllm.benchmark \
     --model allenai/Molmo2-4B --bits 4 --compressed \
     --video /path/to/video.mp4 --max-new-tokens 256

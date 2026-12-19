@@ -313,7 +313,7 @@ def triton_flash_attention_tq4(
         Returns:
             ``(num_q_blocks, batch * H_Q)`` grid dimensions.
         """
-        return (triton.cdiv(N_Q, META["BLOCK_M"]), B * H_Q)
+        return (triton.cdiv(N_Q, META["BLOCK_M"]), B * H_Q)  # ty: ignore[invalid-argument-type]
 
     HEAD_DIM_PAD = _next_pow2(D)
     HALF_D_PAD = _next_pow2(D // 2)

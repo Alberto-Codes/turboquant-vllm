@@ -1,6 +1,6 @@
 site_name: turboquant-vllm
 site_url: https://alberto-codes.github.io/turboquant-vllm/
-site_description: TurboQuant KV cache compression as a drop-in vLLM plugin
+site_description: TurboQuant KV cache research with Hugging Face DynamicCache and migration guidance for native vLLM
 repo_url: https://github.com/Alberto-Codes/turboquant-vllm
 repo_name: Alberto-Codes/turboquant-vllm
 
@@ -82,8 +82,8 @@ markdown_extensions:
 nav:
   - Getting Started: index.md
   - Usage:
-      - vLLM Plugin: usage/vllm.md
-      - HuggingFace: usage/huggingface.md
+      - Migrating from CUSTOM: usage/vllm.md
+      - Hugging Face: usage/huggingface.md
       - Container: usage/container.md
   - Architecture: architecture.md
   - Development: development.md

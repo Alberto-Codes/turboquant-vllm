@@ -382,8 +382,11 @@ class TestCompressedDynamicCache:
         cache.update(torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0)
 
         cc.enable()
-        cache.update(torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0)
-
+        assert cache.get_seq_length() == 1
+        keys, values = cache.update(
+            torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0
+        )
+        assert keys.shape[-2] == values.shape[-2] == cache.get_seq_length() == 2
         assert len(cc._compressed_keys) == 1
 
     def test_decompressed_buffers_accumulate(self) -> None:
@@ -397,7 +400,7 @@ class TestCompressedDynamicCache:
         cache.update(
             torch.randn(1, 4, 10, DIM), torch.randn(1, 4, 10, DIM), layer_idx=0
         )
-        l0_keys = cache.layers[0].keys
+        l0_keys = getattr(cache.layers[0], "keys", None)
         assert l0_keys is not None
         assert l0_keys.numel() > 0
 
@@ -405,8 +408,8 @@ class TestCompressedDynamicCache:
         cache.update(
             torch.randn(1, 4, 10, DIM), torch.randn(1, 4, 10, DIM), layer_idx=1
         )
-        l0_after = cache.layers[0].keys
-        l1_keys = cache.layers[1].keys
+        l0_after = getattr(cache.layers[0], "keys", None)
+        l1_keys = getattr(cache.layers[1], "keys", None)
         assert l0_after is not None
         assert l0_after.numel() > 0  # Not freed
         assert l1_keys is not None
@@ -541,3 +544,51 @@ class TestLazyInitCompat:
 
         assert len(calls) == 1
         assert calls[0][0].shape == keys.shape
+
+
+@pytest.mark.parametrize("wrapper", [CompressedDynamicCache, TurboQuantKVCache])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_update_preserves_metadata(wrapper, enabled, monkeypatch):
+    from transformers import DynamicCache
+
+    cache = DynamicCache()
+    original = cache.update
+    received = []
+
+    def record(key, value, layer_idx, *args, **kwargs):
+        received.append((args, kwargs))
+        return original(key, value, layer_idx)
+
+    monkeypatch.setattr(cache, "update", record)
+    positions = torch.arange(2)
+    metadata = {"cache_position": positions}
+    states = torch.randn(1, 1, 2, DIM)
+    with wrapper(cache, head_dim=DIM) as wrapped:
+        if not enabled:
+            wrapped.disable()
+        cache.update(states, states, 0, metadata)
+        cache.update(states, states, 0, kwargs=metadata, extra=positions)
+
+    assert received == [
+        ((metadata,), {}),
+        ((), {"kwargs": metadata, "extra": positions}),
+    ]
+
+
+def test_failed_update_does_not_append_packed_tokens(monkeypatch):
+    from transformers import DynamicCache
+
+    cache = DynamicCache()
+
+    def reject(key, value, layer_idx):
+        raise AssertionError("unexpected call")
+
+    monkeypatch.setattr(cache, "update", reject)
+    states = torch.randn(1, 1, 2, DIM)
+    with CompressedDynamicCache(cache, head_dim=DIM) as wrapped:
+        for fused in (False, True):
+            wrapped.fused_mode = fused
+            with pytest.raises(TypeError):
+                cache.update(states, states, 0, unsupported=True)
+            assert wrapped.vram_bytes() == 0
+            assert cache.get_seq_length() == 0

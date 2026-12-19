@@ -159,7 +159,7 @@ def _run_verification(
         ValueError: If ``num_kv_shared_layers >= num_hidden_layers``,
             leaving zero unique cache layers to verify.
         RuntimeError: If cache layers are missing keys or values after
-            population (indicates a broken compression pipeline).
+            population, including layers without dense K/V tensors.
     """
     from importlib.metadata import version
 
@@ -277,15 +277,15 @@ def _run_verification(
             ref_layer = ref_cache.layers[layer_idx]
             comp_layer = compressed_cache.layers[layer_idx]
 
-            ref_k = ref_layer.keys
-            ref_v = ref_layer.values
+            ref_k = getattr(ref_layer, "keys", None)
+            ref_v = getattr(ref_layer, "values", None)
             if ref_k is None or ref_v is None:
                 raise RuntimeError(
                     f"Reference cache missing keys/values for layer {layer_idx}"
                 )
 
-            comp_k = comp_layer.keys
-            comp_v = comp_layer.values
+            comp_k = getattr(comp_layer, "keys", None)
+            comp_v = getattr(comp_layer, "values", None)
             if comp_k is None or comp_v is None:
                 raise RuntimeError(
                     f"Compressed cache missing keys/values for layer {layer_idx}"

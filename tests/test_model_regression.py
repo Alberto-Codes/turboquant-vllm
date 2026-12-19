@@ -105,10 +105,10 @@ def _run_model_regression(
                 compressed_cache.update(fake_keys, fake_values, layer_idx)
 
             for layer_idx in range(num_layers):
-                ref_k = ref_cache.layers[layer_idx].keys
-                comp_k = compressed_cache.layers[layer_idx].keys
-                ref_v = ref_cache.layers[layer_idx].values
-                comp_v = compressed_cache.layers[layer_idx].values
+                ref_k = getattr(ref_cache.layers[layer_idx], "keys", None)
+                comp_k = getattr(compressed_cache.layers[layer_idx], "keys", None)
+                ref_v = getattr(ref_cache.layers[layer_idx], "values", None)
+                comp_v = getattr(compressed_cache.layers[layer_idx], "values", None)
                 assert ref_k is not None and comp_k is not None
                 assert ref_v is not None and comp_v is not None
 

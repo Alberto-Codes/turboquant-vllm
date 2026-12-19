@@ -1,6 +1,12 @@
-# TurboQuant Consumer — Roadmap
+# Roadmap
 
-> **Note (2026-04-04):** Phase 3 goals targeting vLLM serving integration, fused Triton kernels, and CUDA graph compatibility are **superseded by [vllm-project/vllm#38479](https://github.com/vllm-project/vllm/pull/38479)**. That PR now provides production-grade native TurboQuant in vLLM (4 named presets, Triton kernels, norm correction, boundary layer protection). This roadmap remains as historical record of the path taken. Future roadmap for this project will focus on HuggingFace transformers workflows and adopting complementary techniques (norm correction, boundary protection) back from the vLLM PR.
+The [breaking transition](https://github.com/Alberto-Codes/turboquant-vllm/issues/86) separates the Hugging Face reference from native serving. The published 1.5.0 package still installs vLLM and advertises CUSTOM. For this unreleased revision, use the [migration guide](site/usage/vllm.md) and [tested wheel example](site/usage/huggingface.md).
+
+The scope covers clean installs and upgrades, independent API checks, real model prefill and decode, explicit memory accounting and publication of the matching documentation. Release and live package verification remain separate gates. Additional architecture work needs a reproducible failure. A new serving backend is outside this scope.
+
+## Historical roadmap and experiments
+
+The sections below preserve the original plans and measurements, including the old “In Progress” and “Future Work” lists. They describe past work on consumer GPUs. For legacy serving follow the [tagged instructions](site/usage/vllm.md#reproducing-historical-results). Use the [memory accounting guide](site/usage/huggingface.md#memory-accounting) when interpreting old ratios. A compressed payload size does not include all retained buffers or measure peak GPU allocation.
 
 Implementation status and path forward for TurboQuant KV cache compression
 on consumer GPUs (RTX 4090, 24 GB VRAM) with Molmo2 vision-language models.
@@ -27,7 +33,7 @@ on consumer GPUs (RTX 4090, 24 GB VRAM) with Molmo2 vision-language models.
 | `TurboQuantCompressorV2` (keys) | Done | 6 | Includes `asymmetric_attention_scores()` |
 | `TurboQuantCompressorMSE` (values) | Done | 2 | MSE-only for value reconstruction |
 
-### Layer 2b: Compressed KV Cache (real VRAM savings)
+### Layer 2b: Compressed KV Cache (payload size)
 
 | Component | Status | Tests | Notes |
 |-----------|--------|-------|-------|

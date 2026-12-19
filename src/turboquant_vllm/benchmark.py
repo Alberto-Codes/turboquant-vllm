@@ -12,9 +12,9 @@ Two modes:
 - **Accuracy-only** (default): TurboQuantKVCache compresses then
   immediately decompresses. Measures quality impact, no VRAM savings.
 - **Compressed** (``--compressed``): CompressedDynamicCache stores uint8
-  indices + fp16 norms. Measures real VRAM savings.
+  indices and FP32 norms alongside decompressed attention buffers.
 
-Measures output text diff, VRAM peak, generation time, and (in compressed
+Measures output text diff, peak PyTorch CUDA allocation, time and (in compressed
 mode) KV cache compression statistics.
 
 Usage:
@@ -40,7 +40,7 @@ Examples:
 
 See Also:
     :class:`turboquant_vllm.TurboQuantKVCache`: Accuracy-only cache wrapper.
-    :class:`turboquant_vllm.CompressedDynamicCache`: Compressed cache with VRAM savings.
+    :class:`turboquant_vllm.CompressedDynamicCache`: Packed and decoded KV storage.
 """
 
 from __future__ import annotations
@@ -54,15 +54,27 @@ from typing import Any
 import torch
 
 
-def _get_vram_mb() -> float:
-    """Get current GPU VRAM usage in MiB.
+def _get_vram_mb() -> float | None:
+    """Get peak PyTorch allocation on the current CUDA device.
 
     Returns:
-        VRAM allocated in MiB, or 0.0 if CUDA is not available.
+        Peak allocation in MiB, or None if CUDA is unavailable.
     """
     if torch.cuda.is_available():
         return torch.cuda.max_memory_allocated() / (1024 * 1024)
-    return 0.0
+    return None
+
+
+def _format_peak(value: float | None) -> str:
+    """Format a PyTorch peak or difference in peaks.
+
+    Args:
+        value: Allocation in MiB, or None when unavailable.
+
+    Returns:
+        Allocation with units or an explicit unmeasured label.
+    """
+    return f"{value:.1f} MiB" if value is not None else "unmeasured"
 
 
 def _reset_vram_tracking() -> None:
@@ -80,6 +92,7 @@ def load_model(
     Detects whether the model is a VLM (e.g., Molmo2) or text-only (e.g.,
     Llama, Mistral) and loads the appropriate classes. The config is loaded
     once and reused for model instantiation to avoid redundant Hub calls.
+    Reports the peak PyTorch CUDA allocation during loading when available.
 
     Args:
         model_id: HuggingFace model identifier (e.g., 'allenai/Molmo2-8B').
@@ -124,7 +137,7 @@ def load_model(
         )
 
     model_vram = _get_vram_mb()
-    print(f"Model loaded: {model_vram:.0f} MiB VRAM")
+    print(f"Model loaded, peak PyTorch CUDA allocation: {_format_peak(model_vram)}")
 
     return model, processor, is_vlm
 
@@ -137,7 +150,7 @@ def run_inference(
     max_new_tokens: int = 256,
     *,
     is_vlm: bool = False,
-) -> tuple[str, float, float]:
+) -> tuple[str, float | None, float]:
     """Run a single inference pass and measure performance.
 
     Args:
@@ -150,7 +163,8 @@ def run_inference(
         is_vlm: Whether the model is a VLM (True) or text-only (False).
 
     Returns:
-        Tuple of (output_text, vram_peak_mib, elapsed_seconds).
+        Tuple of (output_text, vram_peak_mib, elapsed_seconds). The peak is
+        None without CUDA. It includes model and transient allocations.
     """
     if is_vlm:
         content = [{"type": "text", "text": prompt}]
@@ -195,7 +209,7 @@ def run_inference(
     tokens_per_sec = output_len / elapsed if elapsed > 0 else 0
     print(
         f"  Output tokens: {output_len}, {tokens_per_sec:.1f} tok/s, "
-        f"VRAM peak: {vram_peak:.0f} MiB, time: {elapsed:.1f}s"
+        f"peak PyTorch CUDA allocation: {_format_peak(vram_peak)}, time: {elapsed:.1f}s"
     )
 
     return output_text, vram_peak, elapsed
@@ -305,8 +319,8 @@ def run_benchmark(
         video_path: Optional path to a video file (VLM only).
         bits: TurboQuant bits per coordinate.
         max_new_tokens: Maximum tokens to generate.
-        compressed: If True, benchmark CompressedDynamicCache (real VRAM
-            savings). If False, benchmark TurboQuantKVCache (accuracy only).
+        compressed: If True, report packed and retained KV storage with
+            CompressedDynamicCache. Otherwise use TurboQuantKVCache.
 
     Returns:
         Dict with benchmark results including both runs and comparison metrics.
@@ -331,6 +345,7 @@ def run_benchmark(
     )
 
     results: dict = {
+        "vram_peak_scope": "PyTorch peak allocation on the current CUDA device, including model",
         "model_id": model_id,
         "bits": bits,
         "mode": "compressed" if compressed else "accuracy_only",
@@ -375,24 +390,32 @@ def run_benchmark(
         stats = wrappers[-1].compression_stats()
         tq_results["compression_stats"] = stats
         if stats:
-            print(f"  KV cache compression: {stats['compression_ratio']}x")
+            ratio = stats["payload_ratio"]
             print(
-                f"  Compressed: {stats['compressed_mib']:.1f} MiB vs "
-                f"baseline: {stats['baseline_mib']:.1f} MiB "
-                f"(saved {stats['savings_mib']:.1f} MiB)"
+                f"  Packed KV payload: {stats['packed_bytes']} bytes vs "
+                f"{stats['baseline_bytes']} bytes at 16 bits (compressed layers only)"
             )
+            print("  Payload ratio:", f"{ratio}x" if ratio is not None else "undefined")
+            print(f"  Retained KV storage: {stats['retained_bytes']} bytes")
+            print("  Padded serving slot: not applicable to the HF cache")
+    elif compressed:
+        print("  No wrapped cache observed. KV storage unmeasured.")
 
     results["turboquant"] = tq_results
 
     # --- Comparison ---
     texts_match = baseline_text.strip() == tq_text.strip()
     time_ratio = tq_time / baseline_time if baseline_time > 0 else 0
-    vram_delta = baseline_vram - tq_vram
+    vram_delta = (
+        round(baseline_vram - tq_vram, 1)
+        if baseline_vram is not None and tq_vram is not None
+        else None
+    )
 
     results["comparison"] = {
         "texts_identical": texts_match,
         "time_ratio": round(time_ratio, 3),
-        "vram_delta_mib": round(vram_delta, 1),
+        "vram_delta_mib": vram_delta,
         "baseline_text_preview": baseline_text[:200],
         "turboquant_text_preview": tq_text[:200],
     }
@@ -400,7 +423,7 @@ def run_benchmark(
     print("\n=== COMPARISON ===")
     print(f"  Texts identical: {texts_match}")
     print(f"  Time ratio (TQ/baseline): {time_ratio:.2f}x")
-    print(f"  VRAM delta: {vram_delta:+.0f} MiB")
+    print(f"  Peak CUDA allocation delta (baseline - TQ): {_format_peak(vram_delta)}")
     if not texts_match:
         print(f"  Baseline: {baseline_text[:100]}...")
         print(f"  TQ{bits}:     {tq_text[:100]}...")
@@ -412,6 +435,7 @@ def main() -> None:
     """CLI entry point for the benchmark harness.
 
     Supports VLMs (e.g., Molmo2) and text-only models (e.g., Llama, Mistral).
+    Unmeasured CUDA peaks and deltas are represented by JSON null.
     """
     parser = argparse.ArgumentParser(
         description="Benchmark TurboQuant KV cache compression on supported models"
@@ -447,7 +471,7 @@ def main() -> None:
         "--compressed",
         action="store_true",
         default=False,
-        help="Use CompressedDynamicCache for real VRAM savings (default: accuracy-only mode)",
+        help="Report packed payload and retained KV storage (default: accuracy-only mode)",
     )
     parser.add_argument(
         "--output",

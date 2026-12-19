@@ -372,7 +372,7 @@ def fused_paged_tq4_int8_prefill(
     # INT8 / QJL placeholders (compiled out)
     dummy = torch.empty(0, device=q.device)
 
-    grid = (triton.cdiv(num_tokens, 64), H_Q)
+    grid = (triton.cdiv(num_tokens, 64), H_Q)  # ty: ignore[invalid-argument-type]
 
     _fused_paged_tq4_int8_prefill_kernel[grid](
         q_rot,

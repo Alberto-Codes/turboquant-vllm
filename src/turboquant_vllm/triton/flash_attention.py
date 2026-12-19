@@ -325,7 +325,7 @@ def triton_flash_attention(
         Returns:
             ``(num_q_blocks, batch * num_q_heads)`` grid dimensions.
         """
-        return (triton.cdiv(N_Q, META["BLOCK_M"]), B * H_Q)
+        return (triton.cdiv(N_Q, META["BLOCK_M"]), B * H_Q)  # ty: ignore[invalid-argument-type]
 
     _fwd_kernel[grid](
         q,

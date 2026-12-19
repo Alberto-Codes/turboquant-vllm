@@ -26,7 +26,6 @@ Examples:
 
 See Also:
     :mod:`turboquant_vllm.triton.flash_attention_tq4`: Phase 2 fused FA+K kernel.
-    :mod:`turboquant_vllm.vllm.tq4_backend`: vLLM backend that calls this kernel.
 """
 
 from __future__ import annotations
