@@ -165,6 +165,7 @@ class TurboQuantKVCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict[str, Any] | None = None,
+        **extra_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compress and store key/value states in the cache.
 
@@ -184,7 +185,7 @@ class TurboQuantKVCache:
         """
         if not self.enabled:
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, cache_kwargs, **extra_kwargs
             )
 
         # Compress → decompress round-trip: simulates quantization quality loss
@@ -199,7 +200,7 @@ class TurboQuantKVCache:
             compressed_v = self.value_compressor.compress(value_states)
             value_states = self.value_compressor.decompress(compressed_v)
 
-        return self._original_update(key_states, value_states, layer_idx, cache_kwargs)
+        return self._original_update(key_states, value_states, layer_idx, cache_kwargs, **extra_kwargs)
 
     def disable(self) -> None:
         """Disable compression, passing through to original update.
@@ -678,6 +679,7 @@ class CompressedDynamicCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: dict[str, Any] | None = None,
+        **extra_kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compress new tokens and optionally dequantize.
 
@@ -715,7 +717,7 @@ class CompressedDynamicCache:
         """
         if not self.enabled:
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, cache_kwargs, **extra_kwargs
             )
 
         # Full attention bypass: in sliding window models, full attention
@@ -735,7 +737,7 @@ class CompressedDynamicCache:
                 self._compressed_keys.append(None)
                 self._compressed_values.append(None)
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, cache_kwargs, **extra_kwargs
             )
 
         self._original_dtype = key_states.dtype
