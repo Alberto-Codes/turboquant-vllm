@@ -63,6 +63,9 @@ def test_fused_placeholders_retain_shared_input_storage() -> None:
         inputs = torch.ones(3, 1, 1, 1, 128, dtype=torch.bfloat16)
         cache.update(inputs[0], inputs[1], 0)
         assert wrapper.retained_bytes() == 136 + 3 * 256
+        cache.update(inputs[0], inputs[1], 0)
+        assert cache.get_seq_length() == 2
+        assert wrapper.retained_bytes() == 2 * 136 + 3 * 256
         cache.reset()
         assert inputs.eq(1).all()
         assert wrapper.retained_bytes() == 0
