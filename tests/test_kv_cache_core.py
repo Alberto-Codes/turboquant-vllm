@@ -566,7 +566,10 @@ def test_update_preserves_metadata(wrapper, enabled):
         cache.update(states, states, 0, metadata)
         cache.update(states, states, 0, kwargs=metadata, extra=positions)
 
-    assert received == [((metadata,), {}), ((), {"kwargs": metadata, "extra": positions})]
+    assert received == [
+        ((metadata,), {}),
+        ((), {"kwargs": metadata, "extra": positions}),
+    ]
 
 
 def test_failed_update_does_not_append_packed_tokens():

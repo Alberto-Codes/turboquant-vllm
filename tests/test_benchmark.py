@@ -93,3 +93,41 @@ class TestDetectModelConfig:
         model = _make_vlm_config(head_dim=128)
         result = _detect_model_config(model)
         assert result["head_dim"] == 128
+
+
+def test_benchmark_reports_payload_storage_and_unknown_peak(
+    monkeypatch, capsys
+) -> None:
+    import json
+
+    import torch
+    from transformers import DynamicCache
+
+    from turboquant_vllm import benchmark
+
+    def infer(*args, **kwargs):
+        cache = DynamicCache()
+        key, value = torch.randn(2, 1, 1, 1, 128, dtype=torch.bfloat16)
+        cache.update(key, value, 0)
+        return "text", benchmark._get_vram_mb(), 1.0
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        benchmark, "load_model", lambda _: (_make_config(), None, False)
+    )
+    monkeypatch.setattr(benchmark, "run_inference", infer)
+    result = benchmark.run_benchmark("cpu", "test", bits=4, compressed=True)
+    report = json.loads(json.dumps(result))
+    assert report["baseline"]["vram_peak_mib"] is None
+    assert report["turboquant"]["vram_peak_mib"] is None
+    assert report["comparison"]["vram_delta_mib"] is None
+    stats = report["turboquant"]["compression_stats"]
+    assert stats["packed_bytes"] == 136
+    assert stats["retained_bytes"] == 648
+    assert stats["padded_slot_bytes"] is None
+    output = capsys.readouterr().out
+    assert "Payload ratio: 3.76x" in output
+    assert "Retained KV storage: 648 bytes" in output
+    assert "Padded serving slot: not applicable" in output
+    assert "unmeasured" in output
+    assert "saved" not in output

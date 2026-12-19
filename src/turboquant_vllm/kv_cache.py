@@ -6,9 +6,9 @@ Two integration modes:
    Compresses then immediately decompresses, storing lossy FP32 back
    into the standard DynamicCache. Measures quantization quality impact.
 
-2. **CompressedDynamicCache** — Real VRAM savings.
-   Stores uint8 indices + fp16 norms in compressed form. Dequantizes
-   lazily on each cache read (one layer at a time). Supports
+2. **CompressedDynamicCache** — Packed payload and retained KV buffers.
+   Stores uint8 indices and FP32 norms alongside incremental decompressed
+   keys and values for ordinary attention. Supports
    asymmetric K/V bit-widths via ``k_bits`` and ``v_bits`` parameters.
 
 Both use non-invasive method replacement: we save a reference to the
@@ -23,7 +23,7 @@ Usage:
     cache = DynamicCache()
     tq_cache = TurboQuantKVCache(cache, head_dim=128, bits=3)
 
-    # Mode 2: Real VRAM savings (with context manager)
+    # Mode 2: Packed payload (with context manager)
     cache = DynamicCache()
     with CompressedDynamicCache(cache, head_dim=128, bits=3) as compressed:
         pass  # cache.update is patched inside the block
@@ -201,7 +201,9 @@ class TurboQuantKVCache:
             compressed_v = self.value_compressor.compress(value_states)
             value_states = self.value_compressor.decompress(compressed_v)
 
-        return self._original_update(key_states, value_states, layer_idx, *args, **kwargs)
+        return self._original_update(
+            key_states, value_states, layer_idx, *args, **kwargs
+        )
 
     def disable(self) -> None:
         """Disable compression, passing through to original update.
@@ -275,11 +277,11 @@ class _CompressedLayer:
 
 
 class CompressedDynamicCache:
-    """KV cache with real VRAM savings via compressed index storage.
+    """KV cache with compressed index storage.
 
-    Stores TurboQuant-compressed representations and dequantizes lazily
-    on each cache read. Only one layer's decompressed tensors are held
-    in memory at a time — previous layers are freed on the next update.
+    Ordinary attention retains both packed data and decompressed K/V
+    tensors for every compressed layer. Use ``retained_bytes()`` to count
+    these buffers. Measure peak GPU allocation separately.
 
     Supports heterogeneous head dimensions for the lazy dequantized
     (non-fused) cache-read path via per-head_dim compressors created
@@ -288,7 +290,7 @@ class CompressedDynamicCache:
     used for models with mixed head dimensions (e.g. Gemma 4: d=256
     sliding, d=512 global).
 
-    Storage per token per head (head_dim=128):
+    Payload per token per head for K or V alone (head_dim=128):
 
     ============  =======  =====  ===========  ===========
     Mode          Dtype    Bytes  Compression  Quality
@@ -304,13 +306,12 @@ class CompressedDynamicCache:
     10K+ token sequences due to accumulated precision loss.
 
     For models with mixed global and sliding window attention layers
-    (e.g. Gemma-2, Gemma-3), SWA layers automatically bypass compression
-    via the ``is_sliding`` attribute on ``DynamicSlidingWindowLayer``.
-    Only global attention layers are compressed. Pass ``model_config``
-    to enable a diagnostic warning when the cache lacks SWA metadata.
+    (e.g. Gemma-2, Gemma-3), passing ``model_config`` with mixed layer
+    types bypasses full attention layers. Their K/V tensors contribute to
+    retained storage and are excluded from the payload ratio.
 
     Integration strategy: non-invasive method replacement (same pattern
-    as TurboQuantKVCache). Patches ``update()`` and ``get_seq_length()``
+    as TurboQuantKVCache). Patches ``update()``, ``reset()`` and ``get_seq_length()``
     on the wrapped DynamicCache. Supports the context manager protocol
     for automatic ``restore()`` on scope exit, and warns on double-wrap.
     Compatible with both transformers 4.x and 5.x ``lazy_initialization``
@@ -353,7 +354,8 @@ class CompressedDynamicCache:
 
         Sets up per-head_dim compressors (lazily created via
         ``_get_compressors()``), internal storage for compressed
-        representations, and incremental decompressed buffers.
+        representations, and incremental decompressed buffers. Wrapped
+        ``cache.reset()`` clears all of these KV buffers.
         ``fused_mode`` starts disabled. When ``model_config`` has
         mixed sliding/full attention ``layer_types``, full attention
         layers are bypassed (with list padding) to preserve retrieval
@@ -481,6 +483,8 @@ class CompressedDynamicCache:
         # Patch cache methods
         self._original_update = cache.update
         self._original_get_seq_length = cache.get_seq_length
+        self._original_reset = cache.reset
+        cache.reset = self._reset
         cache.update = self._compressed_update
         cache.get_seq_length = self._compressed_get_seq_length
 
@@ -900,10 +904,12 @@ class CompressedDynamicCache:
         """Restore original methods on the wrapped cache.
 
         Call this to fully unwrap the cache and remove all TurboQuant
-        interception.
+        interception. This preserves the cache contents. Call
+        ``cache.reset()`` before restoring to discard KV data.
         """
         self.cache.update = self._original_update
         self.cache.get_seq_length = self._original_get_seq_length
+        self.cache.reset = self._original_reset
 
     def __enter__(self) -> CompressedDynamicCache:
         """Enter the context manager.
@@ -922,10 +928,54 @@ class CompressedDynamicCache:
         self.restore()
         return False
 
-    def vram_bytes(self) -> int:
-        """Calculate total VRAM used by compressed storage.
+    def _reset(self) -> None:
+        """Drop retained dynamic K/V buffers and reset layer bookkeeping.
 
-        SWA-bypassed layers (None entries) are excluded from the total.
+        Older Transformers versions zero dynamic buffers in place. Detach
+        them first so reset also releases storage and cannot overwrite
+        caller-owned inputs used as fused placeholders.
+        """
+        for layer in self.cache.layers:
+            if hasattr(layer, "keys") and hasattr(layer, "values"):
+                layer.keys = layer.values = None
+                layer.is_initialized = False
+        self._original_reset()
+        self._compressed_keys.clear()
+        self._compressed_values.clear()
+
+    def retained_bytes(self) -> int:
+        """Count distinct storage retained by KV data on all devices.
+
+        Includes packed indices and norms, decompressed buffers and layer
+        keys and values (including bypassed layers and fused placeholders).
+        A view retains its entire backing storage. Excludes compressor state,
+        model weights, auxiliary layer state, temporaries and allocator
+        overhead. This snapshot does not measure peak GPU allocation.
+
+        Returns:
+            Bytes in the union of the KV buffers' underlying storages.
+        """
+        tensors: list[torch.Tensor | None] = []
+        for entry in [*self._compressed_keys, *self._compressed_values]:
+            if entry is not None:
+                tensors.extend((entry.indices, entry.norms))
+        for layer in self.cache.layers:
+            tensors.extend(
+                (getattr(layer, "keys", None), getattr(layer, "values", None))
+            )
+
+        sizes: dict[tuple[torch.device, int], int] = {}
+        for tensor in tensors:
+            if tensor is not None:
+                storage = tensor.untyped_storage()
+                sizes[storage.device, storage.data_ptr()] = storage.nbytes()
+        return sum(sizes.values())
+
+    def vram_bytes(self) -> int:
+        """Return logical payload bytes under the legacy method name.
+
+        Counts indices and norms only. See ``retained_bytes()`` for the
+        storage that also includes decoded and bypassed layers.
 
         Returns:
             Total bytes across all compressed layers (keys + values).
@@ -939,10 +989,10 @@ class CompressedDynamicCache:
         return total
 
     def baseline_vram_bytes(self) -> int:
-        """Estimate FP16 VRAM that would be used without compression.
+        """Estimate the equivalent 16-bit payload for compressed layers.
 
         Accounts for nibble-packed indices by doubling the last
-        dimension to recover the original head_dim. SWA-bypassed layers
+        dimension to recover the original head_dim. Bypassed layers
         (None entries) are excluded.
 
         Returns:
@@ -960,47 +1010,61 @@ class CompressedDynamicCache:
         return total
 
     def compression_stats(self) -> dict[str, Any]:
-        """Return compression statistics for reporting.
+        """Return payload and retained KV statistics for the current cache.
 
-        Reports per-component bit-widths, the true ``head_dim``, compression
-        ratio, and per-sequence VRAM estimates at representative context
-        lengths (4K, 16K, 32K tokens). Only counts compressed (non-SWA)
-        layers.  VRAM estimates are per sequence — multiply by batch size
-        for total memory.
+        Legacy ``compression_ratio``, ``savings_mib`` and ``vram_estimate``
+        describe the compressed layers' payload only. Estimates extrapolate
+        each layer's packed layout to the same context length per sequence.
+        ``retained_bytes`` includes bypassed layers and full backing storages.
+        The HF reference has no padded serving slot. Peak GPU allocation
+        requires a separate measurement.
 
         Returns:
-            Dict with layer count, sequence length, per-component bit-widths,
-            compressed/baseline sizes in MiB, compression ratio, VRAM savings,
-            and per-sequence VRAM estimates at representative context lengths.
+            A dictionary of byte counts, payload metrics and cache geometry,
+            or an empty dictionary for an empty cache. Without compressed
+            layers, the payload ratio is undefined.
         """
         compressed_layers = [ck for ck in self._compressed_keys if ck is not None]
-        if not compressed_layers:
+        retained = self.retained_bytes()
+        if not compressed_layers and not retained:
             return {}
 
         compressed_bytes = self.vram_bytes()
         baseline_bytes = self.baseline_vram_bytes()
-        ratio = baseline_bytes / compressed_bytes if compressed_bytes > 0 else 0.0
+        ratio = (
+            round(baseline_bytes / compressed_bytes, 2) if compressed_bytes else None
+        )
 
-        layer = compressed_layers[0]
-        b, h, s, _ = layer.indices.shape
-        num_layers = len(compressed_layers)
-
-        # Per-token-per-head byte cost for each component
-        k_bytes_per_th = _packed_size(self.k_bits, self.head_dim) + 4  # indices + norm
-        v_bytes_per_th = _packed_size(self.v_bits, self.head_dim) + 4
-        bytes_per_token = num_layers * h * (k_bytes_per_th + v_bytes_per_th)
-
-        # VRAM estimates at representative context lengths (per sequence —
-        # multiply by batch_size for total VRAM).
+        # Sum actual per-layer dimensions for heterogeneous models.
+        bytes_per_token = sum(
+            entry.indices.shape[1]
+            * (
+                entry.indices.shape[-1] * entry.indices.element_size()
+                + entry.norms.element_size()
+            )
+            for entry in [*self._compressed_keys, *self._compressed_values]
+            if entry is not None
+        )
         vram_estimate: dict[int, float] = {}
         for ctx_len in (4096, 16384, 32768):
             vram_estimate[ctx_len] = round(bytes_per_token * ctx_len / (1024 * 1024), 2)
 
+        shape = compressed_layers[0].indices.shape if compressed_layers else None
         return {
-            "num_layers": num_layers,
-            "seq_len": s,
-            "batch_size": b,
-            "num_heads": h,
+            "packed_bytes": compressed_bytes,
+            "baseline_bytes": baseline_bytes,
+            "payload_ratio": ratio,
+            "retained_bytes": retained,
+            "padded_slot_bytes": None,
+            "payload_scope": "compressed layers only, including norms, against 16-bit K/V",
+            "retained_scope": (
+                "unique KV storage including bypassed layers and placeholders, "
+                "excluding compressor state, weights, temporaries and allocator overhead"
+            ),
+            "num_layers": len(compressed_layers),
+            "seq_len": shape[2] if shape else None,
+            "batch_size": shape[0] if shape else None,
+            "num_heads": shape[1] if shape else None,
             "head_dim": self.head_dim,
             "bits": self.bits,
             "k_bits": self.k_bits,
@@ -1009,7 +1073,7 @@ class CompressedDynamicCache:
             "v_nibble_packed": self._v_nibble_packed,
             "compressed_mib": compressed_bytes / (1024 * 1024),
             "baseline_mib": baseline_bytes / (1024 * 1024),
-            "compression_ratio": round(ratio, 2),
+            "compression_ratio": ratio,
             "savings_mib": (baseline_bytes - compressed_bytes) / (1024 * 1024),
             "vram_estimate": vram_estimate,
         }

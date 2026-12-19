@@ -24,7 +24,9 @@ def run(v_bits: int | None) -> None:
     model = LlamaForCausalLM(config).to(torch.bfloat16).eval()
     cache = DynamicCache()
     original = cache.update, cache.get_seq_length, cache.reset
-    argument = "cache" if "cache" in signature(model.forward).parameters else "past_key_values"
+    argument = (
+        "cache" if "cache" in signature(model.forward).parameters else "past_key_values"
+    )
     wrapper = (
         CompressedDynamicCache(cache, head_dim=128, k_bits=4, v_bits=v_bits)
         if v_bits is not None
