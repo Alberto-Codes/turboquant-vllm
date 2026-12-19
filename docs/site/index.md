@@ -1,67 +1,18 @@
 # turboquant-vllm
 
-TurboQuant KV cache compression as a drop-in vLLM plugin. **3.76x compression, near-identical output quality, one CLI flag to enable.**
+Use this [TurboQuant](https://arxiv.org/abs/2504.19874) reference to study how quantization changes a Hugging Face `DynamicCache`. For serving, use the native TurboQuant backend in a supported vLLM installation.
 
-> First open-source [TurboQuant](https://arxiv.org/abs/2504.19874) implementation (ICLR 2026) — paper to working vLLM plugin in 72 hours.
+!!! warning "Breaking change after 1.5.0"
+    The published 1.5.0 package requires vLLM and registers a CUSTOM backend even for HF users. The unreleased reference wheel removes the dependency, plugin, extra and manual registration API. Its modern Transformers fix also requires the new wheel.
 
-## Install
+## Choose your workflow
 
-=== "pip"
+- **Research** — [Run a tiny Llama from a clean wheel](usage/huggingface.md) on CPU with Python 3.12, torch 2.14.0 and Transformers 5.27.1. Compare an uncompressed control with K4/V4 and K4/V3 across prefill and decode. Check the [compatibility matrix](usage/huggingface.md#compatibility-matrix) before changing versions.
+- **Serving** — [Migrate from CUSTOM to native vLLM](usage/vllm.md). Check existing environments for stale plugins and choose a vLLM 0.35.0 cache preset. For image changes see [containers](usage/container.md).
+- **Historical experiments** — [Use the matching release and dependencies](usage/vllm.md#reproducing-historical-results) in isolation.
 
-    ```bash
-    pip install turboquant-vllm[vllm]
-    ```
+## What does 3.76× measure?
 
-=== "uv"
+At head width 128, the non-fused K4/V4 reference packs a BF16 key and value pair from 512 to 136 bytes. With 64 tokens and one KV head in a single layer, the packed payload occupies 8,704 bytes. The reconstructed tensors stay live too, bringing the total for those buffers to **41,472 bytes**. Peak GPU allocation remains unmeasured.
 
-    ```bash
-    uv add turboquant-vllm --extra vllm
-    ```
-
-## Quick Start
-
-### vLLM (zero code changes)
-
-```bash
-vllm serve allenai/Molmo2-8B --attention-backend CUSTOM
-```
-
-The TQ4 attention backend registers automatically via vLLM's plugin system. KV cache pages are compressed to 68 bytes/token/head (vs 256 bytes FP16).
-
-### HuggingFace
-
-```python
-from transformers import DynamicCache
-from turboquant_vllm import CompressedDynamicCache
-
-cache = DynamicCache()
-compressed = CompressedDynamicCache(cache, head_dim=128, bits=4)
-
-# Pass cache (not the wrapper) to model.generate()
-# Compression happens transparently on every cache.update()
-```
-
-## Benchmark Results
-
-Molmo2-4B (bfloat16, 36 layers) on RTX 4090 — 11K visual tokens from 2fps video + 256 generation tokens:
-
-| Mode | KV Cache | Compression | Output Quality | Overhead |
-|------|----------|-------------|----------------|----------|
-| FP16 baseline | 1,639 MiB | 1.0x | -- | -- |
-| TQ3 (3-bit) | 845 MiB | 1.94x | ~95% cosine similarity | 2.35x |
-| TQ4 (full dequant) | 435 MiB | 3.76x | ~97% cosine similarity | 3.36x |
-| **TQ4 (incremental)** | **435 MiB** | **3.76x** | **~97% cosine, 100+ matching tokens** | **1.78x** |
-
-## How It Works
-
-1. **Random orthogonal rotation** maps each KV vector onto coordinates that follow a known Beta distribution
-2. **Lloyd-Max scalar quantization** finds optimal centroids for that distribution at 3-4 bits per coordinate
-3. **Nibble packing** stores two 4-bit indices per byte for 3.76x compression
-4. **Incremental dequantization** only decompresses new tokens each decode step, keeping overhead at 1.78x
-
-## Next Steps
-
-- [vLLM Plugin Guide](usage/vllm.md) — serving with TQ4 compression
-- [Container Deployment](usage/container.md) — pre-built image with turboquant-vllm baked in
-- [HuggingFace Guide](usage/huggingface.md) — direct integration with DynamicCache
-- [API Reference](reference/index.md) — auto-generated from docstrings
+Read the [memory accounting example](usage/huggingface.md#memory-accounting), [architecture](architecture.md) and [API reference](reference/index.md).
