@@ -1,10 +1,12 @@
-# Architecture — `turboquant_vllm`
+# Architecture of the Hugging Face reference
 
-> **Note (2026-04-04):** Sections describing planned vLLM serving integration, fused Triton kernels, and production serving paths are **superseded by [vllm-project/vllm#38479](https://github.com/vllm-project/vllm/pull/38479)** which landed a production-grade native TurboQuant backend in vLLM (Triton kernels, CUDA graphs, norm correction, boundary layer protection). This project remains the reference implementation for HuggingFace transformers DynamicCache workflows.
+The [current architecture](site/architecture.md) covers cache interception, compression and reconstruction. See the [compatibility matrix](site/usage/huggingface.md#compatibility-matrix) for the tested Llama forward arguments. The unreleased wheel provides no serving backend. The [migration guide](site/usage/vllm.md) explains how to move from 1.5.0 CUSTOM to native vLLM.
 
-Implementation of Google's **TurboQuant** algorithm (ICLR 2026, arXiv 2504.19874) for compressing transformer KV caches to 3–4 bits per coordinate on consumer GPUs.
+**Memory scope** — At head width 128 a BF16 key and value together occupy 512 bytes. K4/V4 packs the pair into 136 bytes. The non-fused cache also keeps the reconstructed tensors, so the [64-token case](site/usage/huggingface.md#memory-accounting) retains 41,472 bytes across those buffers. Neither quantity measures peak VRAM.
 
----
+## Historical design notes
+
+The diagrams below record early experiments and implementation decisions. Module names, test counts, performance measurements and proposed GPU paths describe that work. Consult the guides above for current support.
 
 ## High-Level Module Map
 
@@ -119,7 +121,7 @@ mindmap
         Accuracy benchmark
         No VRAM savings
       CompressedDynamicCache
-        Real VRAM savings
+        Packed payload
         uint8 storage
     **Codebook**
       LloydMaxCodebook
@@ -292,14 +294,12 @@ flowchart TD
         S1 ==> R1([Return decompressed K, V])
     end
 
-    subgraph mode2 ["Mode 2 — CompressedDynamicCache  (real VRAM savings)"]
+    subgraph mode2 ["Mode 2 — CompressedDynamicCache  (packed payload)"]
         direction TB
         U2[/"cache.update(K, V)"/] ==> C2["Compress → uint8 + fp32"]
         C2 ==> ST2[(Append to
         compressed storage)]:::good
-        ST2 ==> FREE["Free layer L−1
-        decompressed tensors"]
-        FREE ==> DQ2["Dequantize NEW tokens only"]
+        ST2 ==> DQ2["Dequantize NEW tokens only"]
         DQ2 ==> R2([Return decompressed K, V])
     end
 
@@ -307,7 +307,7 @@ flowchart TD
     classDef good fill:#16a085,color:#fff,stroke:#16a085
 ```
 
-**Memory model** (CompressedDynamicCache, head_dim=128):
+**Payload per single K or V vector** (width 128, relative to 256 bytes in BF16)
 
 **TQ3 (3-bit, unpacked) — 132 bytes, 1.94x compression:**
 
@@ -349,7 +349,7 @@ sequenceDiagram
 
     activate Model
     Model ->>+ Cache: update(K, V, layer_idx=L)
-    Cache ->> Cache: Free layer L−1 decompressed tensors
+    Cache ->> Cache: Keep running reconstructed buffers
     Cache ->> Cache: Compress K, V → uint8 + fp32
     Cache ->>+ Store: Append compressed layer L
     Store -->>- Cache: Stored
@@ -477,7 +477,7 @@ flowchart TD
 ```mermaid
 quadrantChart
     title Compression modes — tradeoff space
-    x-axis Low VRAM Savings --> High VRAM Savings
+    x-axis Low payload reduction --> High payload reduction
     y-axis Low Fidelity --> High Fidelity
     quadrant-1 Ideal
     quadrant-2 Quality focus
@@ -500,5 +500,5 @@ quadrantChart
 | **fp32 norms, not fp16** | fp16 norm precision loss compounds across 36 transformer layers, flipping low-confidence logits at 10K+ token sequences. fp32 costs only 2 extra bytes per vector (1.94x → 1.94x for TQ3, negligible for TQ4). |
 | **Non-invasive monkey-patching** | Avoids subclassing `DynamicCache`, which is fragile across `transformers` versions. The wrapper saves and restores the original method. |
 | **`@lru_cache` on Lloyd-Max** | A 32-layer model creates 64 compressors (K+V). Without caching, `scipy.integrate.quad` would run for 2+ minutes at init. |
-| **Incremental dequantization** | `CompressedDynamicCache` dequantizes only new tokens each decode step (not the full cache), maintaining a running decompressed buffer per layer. Previous layer buffers are freed to keep peak VRAM to one decompressed layer at a time. |
+| **Incremental dequantization** | `CompressedDynamicCache` dequantizes only new tokens each decode step (not the full cache), maintaining a running decompressed buffer per layer. The non-fused path retains full-length reconstructed buffers. |
 | **Haar-random rotation via QR** | QR decomposition of a Gaussian matrix produces a uniformly distributed orthogonal matrix, ensuring coordinates are i.i.d. Beta-distributed. |

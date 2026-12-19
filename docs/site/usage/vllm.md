@@ -1,67 +1,76 @@
-# vLLM Plugin
+# Migrating from CUSTOM
 
-This page documents the optional out-of-tree vLLM plugin bridge in `turboquant-vllm`. It is useful when you specifically want the repo's CUSTOM-backend path, but it is not the primary long-term direction of the project.
+**Choose a fresh environment for each workflow.** For serving, vLLM 0.35.0 provides its own TurboQuant backend. For research, use the [Hugging Face wheel example](huggingface.md). Use an old release only to reproduce the corresponding experiment.
 
-For native in-tree vLLM TurboQuant, prefer the upstream path as it matures. Use `turboquant-vllm` primarily for HuggingFace workflows, verification, and architecture research.
+The published `turboquant-vllm==1.5.0` requires vLLM and advertises `tq4_backend` even without the extra. The **unreleased reference wheel** removes that dependency, the `[vllm]` extra, the entry point and the `turboquant_vllm.vllm` module, including `register_tq4_backend()`. Remove those imports and registration calls from launchers. The distribution and top-level Python import keep their names.
 
-## Install
+## Check an existing installation
 
-```bash
-pip install turboquant-vllm[vllm]
-```
-
-## Serve
+Run this with the Python interpreter used by the server. It reads metadata without importing the plugin.
 
 ```bash
-vllm serve allenai/Molmo2-8B --attention-backend CUSTOM
+python - <<'PY'
+from importlib.metadata import entry_points
+for ep in entry_points(group="vllm.general_plugins", name="tq4_backend"):
+    print(ep.dist.name, ep.dist.version, ep.value)
+PY
 ```
 
-The `tq4_backend` entry point registers automatically on import. vLLM will log:
+No output is expected in a clean environment. A line ending in `turboquant_vllm.vllm:register_tq4_backend` identifies the old hook. Even a passing dependency check can miss these failures.
 
-```
-INFO [cuda.py:257] Using AttentionBackendEnum.CUSTOM backend.
-```
+| Symptom | Evidence |
+| --- | --- |
+| Import of `FullAttentionSpec` fails during plugin loading | [1.5.0 with vLLM 0.35.0](https://github.com/Alberto-Codes/turboquant-vllm/issues/93) |
+| `TQ4FullAttentionSpec` rejects `tq_slot_size` | [Reported on an earlier vLLM development build](https://github.com/vllm-project/vllm/issues/41403) |
 
-## How It Works
+If either occurs, rebuild the serving environment without this package. Removing `CUSTOM` from the command alone leaves the hook discoverable. For a shared environment, rehearse the change in a disposable copy first. Replace 1.5.0 there with the new local wheel using `uv pip install --reinstall-package turboquant-vllm /path/to/wheel.whl`, then run `uv pip check` and repeat the metadata check in a fresh process. The previously installed vLLM and its dependencies can remain. If the hook persists, check the launcher’s interpreter, editable installations and inherited site packages. Restart workers only after verifying the replacement environment.
 
-The TQ4 attention backend replaces vLLM's default KV cache page format:
+## Native serving with vLLM 0.35.0
 
-| | FP16 (default) | TQ4 (turboquant-vllm) |
-|---|---|---|
-| Bytes per token per KV head | 256 | 68 |
-| Compression ratio | 1.0x | 3.76x |
-| Storage format | float16 | uint8 nibble-packed + fp32 norms |
+On a supported Linux host, start in an empty directory with uv. Check the native CLI and preset without starting a server.
 
-On each attention step, the backend:
-
-1. Decompresses TQ4 blocks back to float16
-2. Delegates to Flash Attention for the actual attention computation
-3. Only decompresses new tokens incrementally (not the full cache)
-
-## Configuration
-
-The plugin uses sensible defaults. No additional configuration is needed beyond `--attention-backend CUSTOM`, but treat this as a bridge path rather than the default recommendation for new users.
-
-| vLLM Flag | Recommended | Notes |
-|-----------|-------------|-------|
-| `--attention-backend CUSTOM` | Required | Enables TQ4 |
-| `--enforce-eager` | Recommended | CUDA graphs not yet validated with TQ4 |
-| `--max-model-len` | Model-specific | Unchanged from standard vLLM |
-| `--gpu-memory-utilization` | 0.85-0.90 | Unchanged from standard vLLM |
-
-## Manual Registration
-
-If you need to register the backend programmatically (e.g., in a custom launcher):
-
-```python
-from turboquant_vllm.vllm import register_tq4_backend
-
-register_tq4_backend()
+```bash
+uv venv --python 3.12 .venv
+. .venv/bin/activate
+uv pip install vllm==0.35.0 torch==2.14.0 transformers==5.25.1
+uv pip check
+vllm serve --help=all | grep -F turboquant_4bit_nc
+python - <<'PY'
+from vllm.model_executor.layers.quantization.turboquant.config import TurboQuantConfig
+preset = TurboQuantConfig.from_cache_dtype("turboquant_4bit_nc", 128)
+print(preset.slot_size_aligned)
+PY
 ```
 
-## Supported Models
+Expect the CLI to list `turboquant_4bit_nc` and the preset to report **134** bytes. Repeat the metadata check above. These checks cover discovery and configuration only. GPU inference, quality and available context need separate tests with your model and hardware.
 
-Any model supported by vLLM should work with the TQ4 backend. Validated on:
+For a supported deployment, remove `--attention-backend CUSTOM` and the legacy `TQ4_K_BITS` and `TQ4_V_BITS` settings. Select a native preset by cache dtype. This launch example requires a real model path and has **not** been run as part of the CPU checks.
 
-- **Molmo2-4B** — 11K visual tokens, video inference
-- **Molmo2-8B** — 6K context, video + text inference
+```bash
+vllm serve /path/to/supported-model --kv-cache-dtype turboquant_4bit_nc
+```
+
+See the [container migration checklist](container.md) for image and service changes.
+
+## Choosing a layout
+
+The [vLLM 0.35.0 configuration](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/model_executor/layers/quantization/turboquant/config.py) also defines `turboquant_k8v4` (FP8 keys), `turboquant_k3v4_nc` and `turboquant_3bit_nc`. The suffix `nc` enables key norm correction. There is no native K4/V3 preset in this version.
+
+The following sizes cover one **key and value pair**, per token and KV head, at width 128 on a compressed layer.
+
+| Implementation | Keys | Values | Bytes |
+| --- | --- | --- | ---: |
+| HF K4/V3 | 64 index + 4 norm | 128 index + 4 norm | 200 |
+| Native `turboquant_k3v4_nc` | 48 index + 2 norm | 64 index + 4 scale and zero | 118 |
+| HF K4/V4 | 64 index + 4 norm | 64 index + 4 norm | 136 |
+| Native `turboquant_4bit_nc` | 64 index + 2 norm | 64 index + 4 scale and zero | 134 |
+
+The HF reference rotates and Lloyd–Max quantizes both tensors. Its three-bit values use a full byte per index. Native K3/V4 reduces the **key** width and packs three-bit indices. Both native rows use Hadamard rotation and Lloyd–Max keys with uniform value quantization. Even equal bit widths produce incompatible data. The [1.5.0 CUSTOM backend](https://github.com/Alberto-Codes/turboquant-vllm/blob/v1.5.0/src/turboquant_vllm/vllm/tq4_backend.py#L92-L125) additionally padded a 136-byte K4/V4 payload to a **256-byte slot**. Discard old cached pages when switching implementations.
+
+Layer exclusions, padding and [retained tensors](huggingface.md#memory-accounting) affect totals. A slot calculation cannot predict peak VRAM.
+
+## Reproducing historical results
+
+Keep archived environments separate from serving. Match the experiment’s commit, dependencies, model and workload. The [1.5.0 instructions](https://github.com/Alberto-Codes/turboquant-vllm/blob/v1.5.0/docs/site/usage/vllm.md) and [lockfile](https://github.com/Alberto-Codes/turboquant-vllm/blob/v1.5.0/uv.lock) describe the former plugin with vLLM 0.19.0, torch 2.10.0 and Transformers 4.57.6. Several experiments predate those pins.
+
+For example, [experiment 029](https://github.com/Alberto-Codes/turboquant-vllm/blob/v1.5.0/experiments/logs/experiment-029-vllm-serving-benchmarks.md) used **1.3.0 CUSTOM K4/V4** with vLLM 0.18.0 on an RTX 4090. At saturation with 200 Llama-8B prompts, median output throughput was 967 tokens/s versus 1,042 for the isolated FP16 KV baseline. Neither the HF example nor native vLLM was the subject of that measurement.

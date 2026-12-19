@@ -13,14 +13,14 @@
 ```bash
 git clone https://github.com/Alberto-Codes/turboquant-vllm.git
 cd turboquant-vllm
-uv sync --extra vllm
+uv sync --locked
 ```
 
 ## Testing
 
 ```bash
 # All tests (CPU)
-uv run pytest tests/ -v
+uv run pytest tests/ -v -m "not benchmark and not gpu"
 
 # Unit tests only
 uv run pytest -m unit
@@ -53,6 +53,6 @@ uv build
 
 ```bash
 uv sync --extra docs
-uv run mkdocs serve    # local preview at http://127.0.0.1:8000
-uv run mkdocs build    # build to site/
+uv run --extra docs mkdocs serve    # local preview at http://127.0.0.1:8000
+uv run --extra docs mkdocs build    # build to site/
 ```
