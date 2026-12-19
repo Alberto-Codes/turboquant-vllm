@@ -541,3 +541,48 @@ class TestLazyInitCompat:
 
         assert len(calls) == 1
         assert calls[0][0].shape == keys.shape
+
+
+@pytest.mark.parametrize("wrapper", [CompressedDynamicCache, TurboQuantKVCache])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_update_preserves_metadata(wrapper, enabled):
+    from transformers import DynamicCache
+
+    cache = DynamicCache()
+    original = cache.update
+    received = []
+
+    def record(key, value, layer_idx, *args, **kwargs):
+        received.append((args, kwargs))
+        return original(key, value, layer_idx)
+
+    cache.update = record
+    positions = torch.arange(2)
+    metadata = {"cache_position": positions}
+    states = torch.randn(1, 1, 2, DIM)
+    with wrapper(cache, head_dim=DIM) as wrapped:
+        if not enabled:
+            wrapped.disable()
+        cache.update(states, states, 0, metadata)
+        cache.update(states, states, 0, kwargs=metadata, extra=positions)
+
+    assert received == [((metadata,), {}), ((), {"kwargs": metadata, "extra": positions})]
+
+
+def test_failed_update_does_not_append_packed_tokens():
+    from transformers import DynamicCache
+
+    cache = DynamicCache()
+
+    def reject(key, value, layer_idx):
+        raise AssertionError("unexpected call")
+
+    cache.update = reject
+    states = torch.randn(1, 1, 2, DIM)
+    with CompressedDynamicCache(cache, head_dim=DIM) as wrapped:
+        for fused in (False, True):
+            wrapped.fused_mode = fused
+            with pytest.raises(TypeError):
+                cache.update(states, states, 0, unsupported=True)
+            assert wrapped.vram_bytes() == 0
+            assert cache.get_seq_length() == 0

@@ -104,6 +104,10 @@ jobs:
       - uses: Alberto-Codes/docvet@v1
 
   wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        transformers: ["4.57.6", "5.25.1", "5.27.1"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -114,8 +118,10 @@ jobs:
         run: |
           uv venv --python 3.12 "$RUNNER_TEMP/hf"
           python="$RUNNER_TEMP/hf/bin/python"
-          uv pip install --python "$python" dist/*.whl
+          uv pip install --python "$python" --torch-backend cpu dist/*.whl \
+            torch==2.14.0 "transformers==${{ matrix.transformers }}"
           cd "$RUNNER_TEMP"
           uv pip check --python "$python"
           "$python" -I "$GITHUB_WORKSPACE/scripts/check_install.py"
           "$python" -I "$GITHUB_WORKSPACE/tests/test_public_api.py"
+          "$python" -I "$GITHUB_WORKSPACE/scripts/hf_reference.py"

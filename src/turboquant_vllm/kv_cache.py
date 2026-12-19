@@ -164,7 +164,8 @@ class TurboQuantKVCache:
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         layer_idx: int,
-        cache_kwargs: dict[str, Any] | None = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compress and store key/value states in the cache.
 
@@ -177,14 +178,15 @@ class TurboQuantKVCache:
             key_states: Key tensor, shape (batch, heads, seq_len, head_dim).
             value_states: Value tensor, same shape as key_states.
             layer_idx: Transformer layer index.
-            cache_kwargs: Additional cache arguments (passed through).
+            *args: Positional update metadata passed to the underlying cache.
+            **kwargs: Keyword update metadata passed to the underlying cache.
 
         Returns:
             Tuple of (keys, values) decompressed for immediate attention use.
         """
         if not self.enabled:
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, *args, **kwargs
             )
 
         # Compress → decompress round-trip: simulates quantization quality loss
@@ -199,7 +201,7 @@ class TurboQuantKVCache:
             compressed_v = self.value_compressor.compress(value_states)
             value_states = self.value_compressor.decompress(compressed_v)
 
-        return self._original_update(key_states, value_states, layer_idx, cache_kwargs)
+        return self._original_update(key_states, value_states, layer_idx, *args, **kwargs)
 
     def disable(self) -> None:
         """Disable compression, passing through to original update.
@@ -428,8 +430,6 @@ class CompressedDynamicCache:
 
         self._compressed_keys: list[_CompressedLayer | None] = []
         self._compressed_values: list[_CompressedLayer | None] = []
-        self._decompressed_k: list[torch.Tensor | None] = []
-        self._decompressed_v: list[torch.Tensor | None] = []
         self._original_dtype: torch.dtype = torch.bfloat16
         self.fused_mode = False
 
@@ -677,7 +677,8 @@ class CompressedDynamicCache:
         key_states: torch.Tensor,
         value_states: torch.Tensor,
         layer_idx: int,
-        cache_kwargs: dict[str, Any] | None = None,
+        *args: Any,
+        **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compress new tokens and optionally dequantize.
 
@@ -704,18 +705,20 @@ class CompressedDynamicCache:
             key_states: Key tensor, shape ``(batch, heads, seq_len, head_dim)``.
             value_states: Value tensor, same shape as key_states.
             layer_idx: Transformer layer index.
-            cache_kwargs: Additional cache arguments (unused).
+            *args: Positional update metadata passed to the underlying cache.
+            **kwargs: Keyword update metadata passed to the underlying cache.
 
         Returns:
             Tuple of ``(keys, values)`` decompressed for attention use.
 
         Raises:
+            TypeError: If fused mode receives unsupported update arguments.
             RuntimeError: If ``fused_mode`` is True and the layer's
                 head_dim differs from the primary ``self.head_dim``.
         """
         if not self.enabled:
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, *args, **kwargs
             )
 
         # Full attention bypass: in sliding window models, full attention
@@ -735,7 +738,7 @@ class CompressedDynamicCache:
                 self._compressed_keys.append(None)
                 self._compressed_values.append(None)
             return self._original_update(
-                key_states, value_states, layer_idx, cache_kwargs
+                key_states, value_states, layer_idx, *args, **kwargs
             )
 
         self._original_dtype = key_states.dtype
@@ -745,11 +748,15 @@ class CompressedDynamicCache:
             while len(self.cache.layers) <= layer_idx:
                 self.cache.layers.append(self.cache.layer_class_to_replicate())
 
-        # Note: decompressed buffers are NOT freed between layers.
-        # They accumulate across decode steps so each step only
-        # dequantizes the 1 new token (not all 11K+ cached tokens).
-        # VRAM savings come from compressed storage; decompressed
-        # buffers match baseline VRAM for SDPA compatibility.
+        # The experimental fused path bypasses HF's update entirely.
+        # Only dense attention metadata from 4.x and 5.x is supported.
+        if self.fused_mode and (
+            len(args) > 1
+            or (args and kwargs)
+            or len(kwargs) > 1
+            or kwargs.keys() - {"cache_kwargs", "kwargs"}
+        ):
+            raise TypeError("Unsupported cache update arguments in fused mode")
 
         # Compress new tokens to uint8 indices + fp32 norms.
         # Use per-head_dim compressors for heterogeneous architectures
@@ -771,8 +778,23 @@ class CompressedDynamicCache:
             v_comp, value_states, nibble_packed=self._v_nibble_packed
         )
 
-        # Pad compressed storage for SWA-bypassed layers (None = no
-        # compressed data). Mirrors the _decompressed_k padding pattern.
+        layer = self.cache.layers[layer_idx]
+        self._ensure_layer_initialized(layer, key_states, value_states)
+        if self.fused_mode:
+            # Fused attention reads the packed cache. Keep only placeholders.
+            layer.keys, layer.values = key_states, value_states
+            result = key_states, value_states
+        else:
+            # HF owns the running buffer and handles model-specific metadata.
+            # Only publish the packed tokens after HF accepts this update.
+            result = self._original_update(
+                self._dequantize_layer(k_comp, new_ck),
+                self._dequantize_layer(v_comp, new_cv),
+                layer_idx,
+                *args,
+                **kwargs,
+            )
+
         while len(self._compressed_keys) <= layer_idx:
             self._compressed_keys.append(None)
             self._compressed_values.append(None)
@@ -789,58 +811,7 @@ class CompressedDynamicCache:
             self._compressed_keys[layer_idx] = self._cat_layers(existing_k, new_ck)
             self._compressed_values[layer_idx] = self._cat_layers(existing_v, new_cv)
 
-        # Fused mode: skip decompression entirely. The fused TQ4 kernel
-        # reads compressed data via get_compressed(), so decompressed
-        # buffers are never needed. Return key_states/value_states as
-        # placeholders to satisfy the DynamicLayer API.
-        if self.fused_mode:
-            layer = self.cache.layers[layer_idx]
-            self._ensure_layer_initialized(layer, key_states, value_states)
-            # Store minimal placeholders — just the new tokens, not the
-            # full cache. The fused attention function ignores these.
-            layer.keys = key_states
-            layer.values = value_states
-            return key_states, value_states
-
-        # Incremental dequantization: only decompress the NEW tokens
-        # and cat onto a running buffer. Avoids re-dequantizing all 11K+
-        # cached tokens at every layer at every decode step.
-        new_k_decompressed = self._dequantize_layer(k_comp, new_ck)
-        new_v_decompressed = self._dequantize_layer(v_comp, new_cv)
-
-        # Extend buffer lists if needed
-        while len(self._decompressed_k) <= layer_idx:
-            self._decompressed_k.append(None)
-            self._decompressed_v.append(None)
-
-        # Cat onto running buffer (or initialize on first call)
-        if self._decompressed_k[layer_idx] is None:
-            self._decompressed_k[layer_idx] = new_k_decompressed
-            self._decompressed_v[layer_idx] = new_v_decompressed
-        else:
-            prev_k = self._decompressed_k[layer_idx]
-            prev_v = self._decompressed_v[layer_idx]
-            assert prev_k is not None  # guaranteed by the if-branch above
-            assert prev_v is not None
-            self._decompressed_k[layer_idx] = torch.cat(
-                [prev_k, new_k_decompressed], dim=-2
-            )
-            self._decompressed_v[layer_idx] = torch.cat(
-                [prev_v, new_v_decompressed], dim=-2
-            )
-
-        decompressed_k = self._decompressed_k[layer_idx]
-        decompressed_v = self._decompressed_v[layer_idx]
-        assert decompressed_k is not None
-        assert decompressed_v is not None
-
-        # Store in the DynamicLayer for len(cache) / get_seq_length compat
-        layer = self.cache.layers[layer_idx]
-        self._ensure_layer_initialized(layer, key_states, value_states)
-        layer.keys = decompressed_k
-        layer.values = decompressed_v
-
-        return decompressed_k, decompressed_v
+        return result
 
     def _compressed_get_seq_length(self, layer_idx: int = 0) -> int:
         """Return cached sequence length from compressed storage.
