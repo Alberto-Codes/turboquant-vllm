@@ -62,3 +62,9 @@ The reference keeps both compressed and reconstructed tensors for ordinary atten
 - `retained_bytes()` and the `retained_bytes` field count distinct underlying cache storage once, including aliases, bypassed layers and any fused placeholders. Model weights, compressor state, temporary tensors and allocator overhead are outside this count.
 - `padded_slot_bytes` is unset here. The [serving layouts](vllm.md#choosing-a-layout) use their own alignment rules.
 - **Peak VRAM is unknown** in this CPU check. A fused flag alone cannot establish which kernel ran. Measure peak allocation separately on the target GPU.
+
+## Updating benchmark JSON readers
+
+Treat `baseline.vram_peak_mib`, `turboquant.vram_peak_mib` and `comparison.vram_delta_mib` as nullable numbers. Without CUDA the benchmark now emits `null` where 1.5.0 reported zero. A measured peak covers PyTorch allocations on the current CUDA device, including the model and transient allocations. The delta subtracts the compressed run’s peak from the baseline peak.
+
+In `turboquant.compression_stats`, a cache with only bypassed layers has zero packed bytes and null `payload_ratio` and `compression_ratio`. An empty cache returns an empty object. If the benchmark never observed a wrapped cache, this object is absent.

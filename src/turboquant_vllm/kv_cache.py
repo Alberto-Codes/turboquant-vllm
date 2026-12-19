@@ -822,9 +822,9 @@ class CompressedDynamicCache:
         return result
 
     def _compressed_get_seq_length(self, layer_idx: int = 0) -> int:
-        """Return cached sequence length from compressed storage.
+        """Return sequence length, including tokens written with compression off.
 
-        Full-attention-bypassed layers delegate to the original cache.
+        Only fused placeholders need the sequence length from packed storage.
 
         Args:
             layer_idx: Layer to query (default 0).
@@ -832,17 +832,11 @@ class CompressedDynamicCache:
         Returns:
             Number of cached tokens for the given layer.
         """
-        if not self.enabled:
-            return self._original_get_seq_length(layer_idx)
-        # Bypassed layers (full attn in SW models): delegate to uncompressed.
-        if layer_idx in self._full_attn_bypass:
-            return self._original_get_seq_length(layer_idx)
-        if layer_idx >= len(self._compressed_keys):
-            return 0
-        entry = self._compressed_keys[layer_idx]
-        if entry is None:
-            return self._original_get_seq_length(layer_idx)
-        return int(entry.indices.shape[-2])
+        if self.fused_mode and self.enabled and layer_idx < len(self._compressed_keys):
+            entry = self._compressed_keys[layer_idx]
+            if entry is not None:
+                return int(entry.indices.shape[-2])
+        return self._original_get_seq_length(layer_idx)
 
     def get_compressed(
         self, layer_idx: int

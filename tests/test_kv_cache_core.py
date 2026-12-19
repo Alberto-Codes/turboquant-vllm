@@ -382,8 +382,11 @@ class TestCompressedDynamicCache:
         cache.update(torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0)
 
         cc.enable()
-        cache.update(torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0)
-
+        assert cache.get_seq_length() == 1
+        keys, values = cache.update(
+            torch.randn(1, 4, 1, DIM), torch.randn(1, 4, 1, DIM), layer_idx=0
+        )
+        assert keys.shape[-2] == values.shape[-2] == cache.get_seq_length() == 2
         assert len(cc._compressed_keys) == 1
 
     def test_decompressed_buffers_accumulate(self) -> None:
