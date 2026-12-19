@@ -21,13 +21,15 @@ repos:
     hooks:
       - id: uv-lock
 
-  - repo: https://github.com/owenlamont/uv-secure
-    rev: 0.17.0
-    hooks:
-      - id: uv-secure
-
   - repo: local
     hooks:
+      - id: uv-audit
+        name: audit locked dependencies
+        entry: uv audit --locked
+        language: system
+        files: ^(pyproject\.toml|uv\.lock)$
+        pass_filenames: false
+
       - id: ty-check
         name: ty type check
         entry: uv run ty check
