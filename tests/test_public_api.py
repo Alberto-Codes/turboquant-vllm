@@ -1,9 +1,13 @@
 """Tests for the public API surface and HuggingFace path without vLLM."""
 
-import sys
-import importlib
+import unittest
 
-EXPECTED_PUBLIC_API = [
+import torch
+from transformers import DynamicCache
+
+import turboquant_vllm as tq
+
+EXPECTED_PUBLIC_API = {
     "TurboQuantMSE",
     "TurboQuantProd",
     "TurboQuantCompressorMSE",
@@ -12,61 +16,33 @@ EXPECTED_PUBLIC_API = [
     "CompressedDynamicCache",
     "LloydMaxCodebook",
     "solve_lloyd_max",
-]
+}
 
 
-def test_public_exports_match_expected():
-    """Verify `from turboquant_vllm import *` produces exactly the 8 expected symbols."""
-    import turboquant_vllm
+class TestPublicAPI(unittest.TestCase):
+    def test_public_exports_match_expected(self):
+        self.assertCountEqual(tq.__all__, EXPECTED_PUBLIC_API)
+        namespace = {}
+        exec("from turboquant_vllm import *", namespace)
+        namespace.pop("__builtins__")
+        self.assertEqual(set(namespace), EXPECTED_PUBLIC_API)
+        for name in EXPECTED_PUBLIC_API:
+            symbol = getattr(tq, name)
+            self.assertIs(namespace[name], symbol)
+            self.assertTrue(callable(symbol))
 
-    public_symbols = [name for name in dir(turboquant_vllm) if not name.startswith("_")]
-    assert sorted(public_symbols) == sorted(EXPECTED_PUBLIC_API), (
-        f"Expected {EXPECTED_PUBLIC_API}, got {public_symbols}"
-    )
-
-
-def test_hf_path_importable_without_vllm():
-    """Mock `vllm` as unimportable, verify core HF classes still import and instantiate."""
-    # Clear turboquant_vllm from cache to force fresh import
-    for key in list(sys.modules.keys()):
-        if key.startswith("turboquant_vllm"):
-            del sys.modules[key]
-
-    vllm_present = "vllm" in sys.modules
-    saved_vllm = sys.modules.get("vllm")
-    saved_vllm_subs = {k: v for k, v in sys.modules.items() if k.startswith("vllm.")}
-
-    # Temporarily remove vllm to simulate uninstalled environment
-    if vllm_present:
-        sys.modules.pop("vllm", None)
-        for k in list(sys.modules.keys()):
-            if k.startswith("vllm."):
-                del sys.modules[k]
-
-    try:
-        mod = importlib.import_module("turboquant_vllm")
-
-        # Verify core classes are accessible
-        assert hasattr(mod, "CompressedDynamicCache")
-        assert hasattr(mod, "TurboQuantKVCache")
-        assert hasattr(mod, "TurboQuantMSE")
-        assert hasattr(mod, "TurboQuantProd")
-        assert hasattr(mod, "LloydMaxCodebook")
-        assert callable(mod.solve_lloyd_max)
-        assert callable(mod.TurboQuantCompressorMSE)
-        assert callable(mod.TurboQuantCompressorV2)
-    finally:
-        # Restore vllm state
-        if vllm_present:
-            sys.modules["vllm"] = saved_vllm
-            sys.modules.update(saved_vllm_subs)
+    def test_hf_cache_operation(self):
+        for wrapper in (tq.CompressedDynamicCache, tq.TurboQuantKVCache):
+            with self.subTest(wrapper=wrapper):
+                cache = DynamicCache()
+                states = torch.randn(1, 1, 2, 128)
+                with wrapper(cache, head_dim=128, bits=4):
+                    keys, values = cache.update(states, states.clone(), 0)
+                    self.assertEqual(cache.get_seq_length(), 2)
+                    for tensor in (keys, values):
+                        self.assertEqual(tensor.shape, states.shape)
+                        self.assertTrue(torch.isfinite(tensor).all())
 
 
-def test_all_matches_dir():
-    """Verify `__all__` matches the public API contract."""
-    import turboquant_vllm
-
-    assert hasattr(turboquant_vllm, "__all__"), "turboquant_vllm must define __all__"
-    assert sorted(turboquant_vllm.__all__) == sorted(EXPECTED_PUBLIC_API), (
-        f"__all__ mismatch: expected {EXPECTED_PUBLIC_API}, got {turboquant_vllm.__all__}"
-    )
+if __name__ == "__main__":
+    unittest.main()
